@@ -85,6 +85,21 @@ namespace TerminalAppLocalTests
 
         TEST_METHOD(SwapPanes);
 
+        TEST_METHOD(PreCalculateCanSplitForPaneDrop);
+        TEST_METHOD(AttachPaneTreeToExactTarget);
+        TEST_METHOD(PaneDragMetadataOmitsSettingsTab);
+        TEST_METHOD(PaneDropPreviewGeometry);
+        TEST_METHOD(PendingPaneDropStateAndIdentity);
+        TEST_METHOD(CommitLocalPaneMoveIntoExactTarget);
+        TEST_METHOD(LocalPaneMoveValidationFailureLeavesSourceAlone);
+        TEST_METHOD(AttachContentMergesRemoteTabIntoTarget);
+        TEST_METHOD(RemoteLateFailureLeavesContentAsNormalTab);
+        TEST_METHOD(SettingsTabRejectedAsPaneDropSourceAtCommit);
+        TEST_METHOD(SettingsTabRejectedAsPaneDropDestinationAtCommit);
+        TEST_METHOD(TabHoverSwitchRestoreSemantics);
+        TEST_METHOD(TabDragLeakGuardArming);
+        TEST_METHOD(DetachRootOfNestedTreeDoesNotThrow);
+
         TEST_METHOD(NextMRUTab);
         TEST_METHOD(VerifyCommandPaletteTabSwitcherOrder);
 
@@ -111,6 +126,18 @@ namespace TerminalAppLocalTests
         void _initializeTerminalPage(winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
                                      CascadiaSettings initialSettings);
         winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage> _commonSetup();
+        static void _splitFocusedTab(winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+                                     SplitDirection direction);
+        static void _makeDropTarget(winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+                                    uint32_t tabIndex,
+                                    uint32_t paneId,
+                                    SplitDirection direction,
+                                    const winrt::Windows::Foundation::Size& sourceMinSize,
+                                    winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget& dropTarget,
+                                    winrt::TerminalApp::implementation::TerminalPage::PaneDragSource& dragSource);
+        static IVector<ActionAndArgs> _takeTabContentForTransfer(
+            winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+            const winrt::com_ptr<winrt::TerminalApp::implementation::Tab>& tab);
         winrt::com_ptr<winrt::TerminalApp::implementation::WindowProperties> _windowProperties;
         winrt::com_ptr<winrt::TerminalApp::implementation::ContentManager> _contentManager;
     };
@@ -1524,6 +1551,882 @@ namespace TerminalAppLocalTests
             auto focusedTabIndexOpt{ page->_GetFocusedTabIndex() };
             VERIFY_IS_TRUE(focusedTabIndexOpt.has_value());
             VERIFY_ARE_EQUAL(2u, focusedTabIndexOpt.value());
+        });
+    }
+
+    // Verify the preflight that a pane drop needs: splitting an _explicit_ pane
+    // of a tab, with a source pane tree that has a minimum size of its own.
+    void TabTests::PreCalculateCanSplitForPaneDrop()
+    {
+        auto page = _commonSetup();
+
+        Log::Comment(L"Set up a tab with two panes side by side.");
+        uint32_t firstId = 0, secondId = 0;
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+            auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            firstId = tab->_activePane->Id().value();
+            page->_SplitPane(nullptr, SplitDirection::Right, 0.5f, page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr));
+            secondId = tab->_activePane->Id().value();
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_ARE_EQUAL(2, tab->GetLeafPaneCount());
+            VERIFY_ARE_NOT_EQUAL(firstId, secondId);
+            VERIFY_ARE_EQUAL(secondId, tab->_activePane->Id().value());
+
+            const auto firstPane = tab->_rootPane->FindPane(firstId);
+            VERIFY_IS_NOT_NULL(firstPane);
+
+            Log::Comment(L"The tab's minimum size covers the whole tree, not just one pane.");
+            const auto treeMinSize = tab->GetMinSize();
+            const auto leafMinSize = firstPane->GetMinSize();
+            VERIFY_IS_TRUE(treeMinSize.Width > leafMinSize.Width);
+            VERIFY_ARE_EQUAL(treeMinSize.Height, leafMinSize.Height);
+
+            const winrt::Windows::Foundation::Size availableSpace{ 2000, 2000 };
+
+            Log::Comment(L"Existing callers still target the active pane, and still resolve Automatic splits.");
+            const auto automaticSplit = tab->PreCalculateCanSplit(SplitDirection::Automatic, 0.5f, { 2000, 500 });
+            VERIFY_IS_TRUE(automaticSplit.has_value());
+            VERIFY_ARE_EQUAL(static_cast<int32_t>(SplitDirection::Right), static_cast<int32_t>(automaticSplit.value()));
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(SplitDirection::Right, 0.5f, { 10, 10 }).has_value());
+
+            Log::Comment(L"Targeting the active pane explicitly gives the same answer as the old overload.");
+            const auto viaOldOverload = tab->PreCalculateCanSplit(SplitDirection::Right, 0.5f, availableSpace);
+            const auto viaNewOverload = tab->PreCalculateCanSplit(tab->_activePane, SplitDirection::Right, 0.5f, availableSpace, std::nullopt);
+            VERIFY_ARE_EQUAL(viaOldOverload.has_value(), viaNewOverload.has_value());
+            VERIFY_IS_TRUE(viaNewOverload.has_value());
+            VERIFY_ARE_EQUAL(static_cast<int32_t>(viaOldOverload.value()), static_cast<int32_t>(viaNewOverload.value()));
+
+            Log::Comment(L"We can preflight a split of a pane that isn't the active one.");
+            const auto explicitTarget = tab->PreCalculateCanSplit(firstPane, SplitDirection::Right, 0.5f, availableSpace, std::nullopt);
+            VERIFY_IS_TRUE(explicitTarget.has_value());
+            VERIFY_ARE_EQUAL(static_cast<int32_t>(SplitDirection::Right), static_cast<int32_t>(explicitTarget.value()));
+
+            Log::Comment(L"A pane that isn't in this tab is never a valid target.");
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(nullptr, SplitDirection::Right, 0.5f, availableSpace, std::nullopt).has_value());
+
+            Log::Comment(L"A small source tree fits into either axis.");
+            VERIFY_IS_TRUE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Right, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10, 10 }).has_value());
+            VERIFY_IS_TRUE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Down, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10, 10 }).has_value());
+
+            Log::Comment(L"A source tree that's too big for its half of the split axis is rejected.");
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Right, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10000, 10 }).has_value());
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Down, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10, 10000 }).has_value());
+
+            Log::Comment(L"A source tree that fits the split axis but not the cross axis is rejected too.");
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Right, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10, 10000 }).has_value());
+            VERIFY_IS_FALSE(tab->PreCalculateCanSplit(firstPane, SplitDirection::Down, 0.5f, availableSpace, winrt::Windows::Foundation::Size{ 10000, 10 }).has_value());
+        });
+    }
+
+    // Verify the mutation half of a pane drop: attaching a whole incoming pane
+    // tree to an _exact_ pane of a tab, rather than to whichever pane is active.
+    void TabTests::AttachPaneTreeToExactTarget()
+    {
+        auto page = _commonSetup();
+
+        Log::Comment(L"Set up a tab with two panes side by side. The second one is active.");
+        uint32_t firstId = 0, secondId = 0;
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+            auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            firstId = tab->_activePane->Id().value();
+            page->_SplitPane(nullptr, SplitDirection::Right, 0.5f, page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr));
+            secondId = tab->_activePane->Id().value();
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_ARE_EQUAL(2, tab->GetLeafPaneCount());
+            VERIFY_ARE_NOT_EQUAL(firstId, secondId);
+            VERIFY_ARE_EQUAL(secondId, tab->_activePane->Id().value());
+
+            Log::Comment(L"Build a detached two-leaf tree, the shape a dragged tab's root has.");
+            auto incomingFirst = page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr);
+            auto incomingSecond = page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr);
+            VERIFY_IS_NOT_NULL(incomingFirst);
+            VERIFY_IS_NOT_NULL(incomingSecond);
+            incomingFirst->SetActive();
+            auto incoming = std::make_shared<Pane>(incomingFirst, incomingSecond, ::SplitState::Vertical, 0.5f);
+
+            auto target = tab->_rootPane->FindPane(firstId);
+            VERIFY_IS_NOT_NULL(target);
+            VERIFY_IS_TRUE(target != tab->_activePane, L"We're deliberately targeting the pane that isn't active");
+
+            Log::Comment(L"Bad arguments never mutate the tab.");
+            VERIFY_IS_FALSE(tab->AttachPane(nullptr, target, SplitDirection::Down, 0.5f));
+            VERIFY_IS_FALSE(tab->AttachPane(incoming, nullptr, SplitDirection::Down, 0.5f));
+            VERIFY_IS_FALSE(tab->AttachPane(incoming, target, SplitDirection::Automatic, 0.5f));
+            VERIFY_ARE_EQUAL(2, tab->GetLeafPaneCount());
+
+            Log::Comment(L"A pane that isn't in this tab is not a target either.");
+            auto stray = page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr);
+            VERIFY_IS_NOT_NULL(stray);
+            stray->Id(firstId);
+            VERIFY_IS_FALSE(tab->AttachPane(incoming, stray, SplitDirection::Down, 0.5f));
+            VERIFY_ARE_EQUAL(2, tab->GetLeafPaneCount());
+
+            Log::Comment(L"Attach the whole tree below the non-active pane.");
+            VERIFY_IS_TRUE(tab->AttachPane(incoming, target, SplitDirection::Down, 0.5f));
+
+            Log::Comment(L"Every leaf of both trees survived.");
+            VERIFY_ARE_EQUAL(4, tab->GetLeafPaneCount());
+
+            Log::Comment(L"The target handed its ID to the half that kept its content.");
+            const auto targetAfter = tab->_rootPane->FindPane(firstId);
+            VERIFY_IS_NOT_NULL(targetAfter);
+            VERIFY_IS_TRUE(targetAfter != target, L"The old leaf became the parent of the split");
+            VERIFY_IS_TRUE(targetAfter->GetContent() != nullptr);
+            VERIFY_IS_TRUE(target->GetContent() == nullptr);
+
+            Log::Comment(L"The pane we didn't target was left completely alone.");
+            VERIFY_IS_NOT_NULL(tab->_rootPane->FindPane(secondId));
+
+            Log::Comment(L"The incoming leaves were renumbered into this tab's ID space.");
+            VERIFY_IS_TRUE(incomingFirst->Id().has_value());
+            VERIFY_IS_TRUE(incomingSecond->Id().has_value());
+            VERIFY_ARE_NOT_EQUAL(firstId, incomingFirst->Id().value());
+            VERIFY_ARE_NOT_EQUAL(secondId, incomingFirst->Id().value());
+            VERIFY_ARE_NOT_EQUAL(incomingFirst->Id().value(), incomingSecond->Id().value());
+
+            Log::Comment(L"Focus followed the content the user dragged.");
+            VERIFY_IS_NOT_NULL(tab->_activePane);
+            VERIFY_IS_TRUE(tab->_activePane == incomingFirst || tab->_activePane == incomingSecond);
+        });
+    }
+
+    // The drag metadata is the only thing that tells a content drop target
+    // whether a drag is a pane drop at all. A Settings tab has to stay draggable
+    // as a tab while never advertising itself as a pane.
+    void TabTests::PaneDragMetadataOmitsSettingsTab()
+    {
+        using namespace winrt::TerminalApp::implementation;
+
+        auto page = _commonSetup();
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            const auto terminalTab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_ARE_EQUAL(2, terminalTab->GetLeafPaneCount());
+
+            Log::Comment(L"A terminal tab advertises a drag ID and its whole tree's minimum size.");
+            DataPackage terminalPackage{};
+            const auto dragId = page->_describeTabDrag(terminalPackage, terminalTab);
+            VERIFY_ARE_NOT_EQUAL(0ull, dragId);
+
+            const auto source = page->_paneDragSourceFromDataView(terminalPackage.GetView());
+            VERIFY_IS_TRUE(source.has_value());
+            VERIFY_ARE_EQUAL(dragId, source->dragId);
+            VERIFY_ARE_EQUAL(page->_WindowProperties.WindowId(), source->windowId);
+
+            const auto treeMinSize = terminalTab->GetMinSize();
+            VERIFY_ARE_EQUAL(treeMinSize.Width, source->minSize.Width);
+            VERIFY_ARE_EQUAL(treeMinSize.Height, source->minSize.Height);
+
+            Log::Comment(L"Every drag gets its own ID, so a target can tell them apart.");
+            DataPackage secondPackage{};
+            VERIFY_ARE_NOT_EQUAL(dragId, page->_describeTabDrag(secondPackage, terminalTab));
+
+            Log::Comment(L"The Settings tab still identifies itself, but never as a pane source.");
+            const auto settingsTab = page->_tabs.GetAt(1);
+            page->_settingsTab = settingsTab;
+
+            DataPackage settingsPackage{};
+            VERIFY_ARE_EQUAL(0ull, page->_describeTabDrag(settingsPackage, page->_GetTabImpl(settingsTab)));
+            VERIFY_IS_TRUE(settingsPackage.Properties().HasKey(winrt::hstring{ TabDragWindowIdKey }));
+            VERIFY_IS_TRUE(settingsPackage.Properties().HasKey(winrt::hstring{ TabDragPidKey }));
+            VERIFY_IS_FALSE(settingsPackage.Properties().HasKey(winrt::hstring{ TabDragIdKey }));
+            VERIFY_IS_FALSE(page->_paneDragSourceFromDataView(settingsPackage.GetView()).has_value());
+
+            Log::Comment(L"Somebody else's package is never a pane source either.");
+            DataPackage foreign{};
+            foreign.SetText(L"hello");
+            VERIFY_IS_FALSE(page->_paneDragSourceFromDataView(foreign.GetView()).has_value());
+        });
+    }
+
+    // The pure geometry the drag preview and the tab-strip hover both depend on.
+    void TabTests::PaneDropPreviewGeometry()
+    {
+        using TerminalPage = winrt::TerminalApp::implementation::TerminalPage;
+
+        constexpr winrt::Windows::Foundation::Rect bounds{ 100.0f, 50.0f, 400.0f, 200.0f };
+
+        Log::Comment(L"The preview is exactly the half of the pane the new tree would take.");
+        const auto left = TerminalPage::_paneDropPreviewBounds(bounds, SplitDirection::Left);
+        VERIFY_ARE_EQUAL(100.0f, left.X);
+        VERIFY_ARE_EQUAL(50.0f, left.Y);
+        VERIFY_ARE_EQUAL(200.0f, left.Width);
+        VERIFY_ARE_EQUAL(200.0f, left.Height);
+
+        const auto right = TerminalPage::_paneDropPreviewBounds(bounds, SplitDirection::Right);
+        VERIFY_ARE_EQUAL(300.0f, right.X);
+        VERIFY_ARE_EQUAL(50.0f, right.Y);
+        VERIFY_ARE_EQUAL(200.0f, right.Width);
+        VERIFY_ARE_EQUAL(200.0f, right.Height);
+
+        const auto up = TerminalPage::_paneDropPreviewBounds(bounds, SplitDirection::Up);
+        VERIFY_ARE_EQUAL(100.0f, up.X);
+        VERIFY_ARE_EQUAL(50.0f, up.Y);
+        VERIFY_ARE_EQUAL(400.0f, up.Width);
+        VERIFY_ARE_EQUAL(100.0f, up.Height);
+
+        const auto down = TerminalPage::_paneDropPreviewBounds(bounds, SplitDirection::Down);
+        VERIFY_ARE_EQUAL(100.0f, down.X);
+        VERIFY_ARE_EQUAL(150.0f, down.Y);
+        VERIFY_ARE_EQUAL(400.0f, down.Width);
+        VERIFY_ARE_EQUAL(100.0f, down.Height);
+
+        Log::Comment(L"The tab-strip hit test is half-open: the origin is in, the far edge is out.");
+        VERIFY_IS_TRUE(TerminalPage::_pointWithinSize({ 0.0f, 0.0f }, 100.0, 30.0));
+        VERIFY_IS_TRUE(TerminalPage::_pointWithinSize({ 99.0f, 29.0f }, 100.0, 30.0));
+        VERIFY_IS_FALSE(TerminalPage::_pointWithinSize({ 100.0f, 15.0f }, 100.0, 30.0));
+        VERIFY_IS_FALSE(TerminalPage::_pointWithinSize({ 50.0f, 30.0f }, 100.0, 30.0));
+
+        Log::Comment(L"A point before the element, or an element with no size, is never inside.");
+        VERIFY_IS_FALSE(TerminalPage::_pointWithinSize({ -1.0f, 15.0f }, 100.0, 30.0));
+        VERIFY_IS_FALSE(TerminalPage::_pointWithinSize({ 50.0f, -1.0f }, 100.0, 30.0));
+        VERIFY_IS_FALSE(TerminalPage::_pointWithinSize({ 0.0f, 0.0f }, 0.0, 0.0));
+    }
+
+    // Verify the destination-local bookkeeping a pane drop needs: stashing a
+    // pending target, revalidating it right before mutation, and picking out a
+    // newly created tab by identity rather than by index.
+    void TabTests::PendingPaneDropStateAndIdentity()
+    {
+        auto page = _commonSetup();
+
+        uint32_t firstId = 0;
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+            auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            firstId = tab->_activePane->Id().value();
+            page->_SplitPane(nullptr, SplitDirection::Right, 0.5f, page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr));
+        });
+        Sleep(250);
+
+        winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+        winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+        dragSource.windowId = 1;
+        dragSource.dragId = 42;
+        dragSource.minSize = { 10, 10 };
+
+        const winrt::Windows::Foundation::Size availableSpace{ 2000, 2000 };
+
+        TestOnUIThread([&]() {
+            const auto projectedTab = page->_tabs.GetAt(0);
+            const auto targetPane = page->_GetTabImpl(projectedTab)->_rootPane->FindPane(firstId);
+            VERIFY_IS_NOT_NULL(targetPane);
+            dropTarget.tab = winrt::make_weak(projectedTab);
+            dropTarget.pane = targetPane;
+            // Staging must trust the captured identities, not a tab index that
+            // may have shifted after the last DragOver.
+            dropTarget.tabIndex = std::numeric_limits<uint32_t>::max();
+            dropTarget.paneId = firstId;
+            dropTarget.direction = SplitDirection::Right;
+
+            Log::Comment(L"A validated drop target becomes an identity-based pending target.");
+            const auto pending = page->_makePendingPaneDropTarget(dropTarget);
+            VERIFY_IS_TRUE(pending.has_value());
+            VERIFY_ARE_EQUAL(firstId, pending->paneId);
+            VERIFY_IS_TRUE(pending->tab.get() != nullptr);
+
+            Log::Comment(L"It resolves back to the exact pane we pointed at.");
+            const auto resolved = page->_resolvePendingPaneDrop(*pending, dragSource.minSize, availableSpace);
+            VERIFY_IS_TRUE(resolved.has_value());
+            VERIFY_IS_NOT_NULL(resolved->pane);
+            VERIFY_ARE_EQUAL(firstId, resolved->pane->Id().value());
+            VERIFY_ARE_EQUAL(static_cast<int32_t>(SplitDirection::Right), static_cast<int32_t>(resolved->direction));
+
+            Log::Comment(L"An incoming tree that no longer fits is rejected.");
+            VERIFY_IS_FALSE(page->_resolvePendingPaneDrop(*pending, winrt::Windows::Foundation::Size{ 10000, 10 }, availableSpace).has_value());
+
+            Log::Comment(L"So is a destination that has since become too small.");
+            VERIFY_IS_FALSE(page->_resolvePendingPaneDrop(*pending, dragSource.minSize, winrt::Windows::Foundation::Size{ 10, 10 }).has_value());
+
+            Log::Comment(L"Neither is a pane ID that no longer names that pane.");
+            auto stale{ *pending };
+            stale.paneId = 0xf00d;
+            VERIFY_IS_FALSE(page->_resolvePendingPaneDrop(stale, dragSource.minSize, availableSpace).has_value());
+
+            Log::Comment(L"Nor is a tab that has gone away.");
+            auto deadTab{ *pending };
+            deadTab.tab = {};
+            VERIFY_IS_FALSE(page->_resolvePendingPaneDrop(deadTab, dragSource.minSize, availableSpace).has_value());
+
+            Log::Comment(L"Nor is a pane that has been detached from the tree.");
+            auto strayPane = page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr);
+            VERIFY_IS_NOT_NULL(strayPane);
+            auto detached{ *pending };
+            detached.pane = strayPane;
+            VERIFY_IS_FALSE(page->_resolvePendingPaneDrop(detached, dragSource.minSize, availableSpace).has_value());
+        });
+
+        TestOnUIThread([&]() {
+            Log::Comment(L"Stashed state is one-shot: the second consumer gets nothing.");
+            VERIFY_IS_TRUE(page->_stashPendingRemotePaneMove(dropTarget));
+            const auto taken = page->_takePendingRemotePaneMove();
+            VERIFY_IS_TRUE(taken.has_value());
+            VERIFY_ARE_EQUAL(page->_tabs.Size(), static_cast<uint32_t>(taken->preexistingTabs.size()));
+            VERIFY_IS_FALSE(page->_takePendingRemotePaneMove().has_value());
+
+            Log::Comment(L"Cleanup is idempotent, and clears both flavours.");
+            VERIFY_IS_TRUE(page->_stashPendingLocalPaneMove(dropTarget, page->_GetTabImpl(page->_tabs.GetAt(0))));
+            VERIFY_IS_FALSE(page->_takePendingRemotePaneMove().has_value());
+            page->_clearPendingPaneMoves();
+            page->_clearPendingPaneMoves();
+            VERIFY_IS_FALSE(page->_takePendingLocalPaneMove().has_value());
+
+            Log::Comment(L"A local move needs a source tab.");
+            VERIFY_IS_FALSE(page->_stashPendingLocalPaneMove(dropTarget, nullptr));
+        });
+
+        std::vector<winrt::TerminalApp::Tab> snapshot;
+        TestOnUIThread([&]() {
+            snapshot = page->_snapshotTabIdentities();
+            VERIFY_ARE_EQUAL(1u, static_cast<uint32_t>(snapshot.size()));
+            VERIFY_IS_TRUE(page->_tabAddedSinceSnapshot(snapshot) == nullptr);
+        });
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 1 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+
+            Log::Comment(L"Exactly one tab is new, and we find it by identity.");
+            const auto added = page->_tabAddedSinceSnapshot(snapshot);
+            VERIFY_IS_TRUE(added != nullptr);
+            VERIFY_IS_TRUE(added != snapshot.at(0));
+
+            uint32_t index{};
+            VERIFY_IS_TRUE(page->_tabs.IndexOf(added, index));
+        });
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 1 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(3u, page->_tabs.Size());
+
+            Log::Comment(L"Two new tabs is ambiguous, so we refuse to guess.");
+            VERIFY_IS_TRUE(page->_tabAddedSinceSnapshot(snapshot) == nullptr);
+        });
+    }
+
+    // Helper: give the currently focused tab a second pane.
+    void TabTests::_splitFocusedTab(winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+                                    const SplitDirection direction)
+    {
+        TestOnUIThread([&]() {
+            page->_SplitPane(nullptr, direction, 0.5f, page->_MakePane(nullptr, page->_GetFocusedTab(), nullptr));
+        });
+        Sleep(250);
+    }
+
+    // Helper: build the pending-drop input for a given tab/pane, the way an
+    // accepted content-area drop would have.
+    void TabTests::_makeDropTarget(winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+                                   const uint32_t tabIndex,
+                                   const uint32_t paneId,
+                                   const SplitDirection direction,
+                                   const winrt::Windows::Foundation::Size& sourceMinSize,
+                                   winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget& dropTarget,
+                                   winrt::TerminalApp::implementation::TerminalPage::PaneDragSource& dragSource)
+    {
+        const auto projectedTab = page->_tabs.GetAt(tabIndex);
+        const auto pane = page->_GetTabImpl(projectedTab)->_rootPane->FindPane(paneId);
+        VERIFY_IS_NOT_NULL(pane);
+
+        dragSource.windowId = 0;
+        dragSource.dragId = 99;
+        dragSource.minSize = sourceMinSize;
+
+        dropTarget.tab = winrt::make_weak(projectedTab);
+        dropTarget.pane = pane;
+        dropTarget.tabIndex = tabIndex;
+        dropTarget.paneId = paneId;
+        dropTarget.direction = direction;
+    }
+
+    // The same-window commit: a whole multi-pane source tree lands on an exact,
+    // non-active pane of another tab, and the emptied source tab goes away.
+    void TabTests::CommitLocalPaneMoveIntoExactTarget()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+            destPaneId = page->_GetTabImpl(page->_tabs.GetAt(0))->_activePane->Id().value();
+        });
+
+        Log::Comment(L"Destination tab gets two panes; the drop target is the one that isn't active.");
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        Log::Comment(L"Source tab gets two panes as well, so we're moving a whole tree.");
+        _splitFocusedTab(page, SplitDirection::Down);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            const auto destTab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            const auto sourceTab = page->_GetTabImpl(page->_tabs.GetAt(1));
+            VERIFY_ARE_EQUAL(2, destTab->GetLeafPaneCount());
+            VERIFY_ARE_EQUAL(2, sourceTab->GetLeafPaneCount());
+
+            const auto sourceRoot = sourceTab->GetRootPane();
+            VERIFY_IS_NOT_NULL(sourceRoot);
+
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, sourceTab->GetMinSize(), dropTarget, dragSource);
+
+            VERIFY_IS_TRUE(page->_stashPendingLocalPaneMove(dropTarget, sourceTab));
+            VERIFY_IS_TRUE(page->_commitPendingLocalPaneMove());
+
+            Log::Comment(L"The emptied source tab was removed through the normal lifecycle.");
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+
+            const auto merged = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_IS_TRUE(merged.get() == destTab.get());
+
+            Log::Comment(L"Every leaf of both trees survived, and the source tree kept its shape.");
+            VERIFY_ARE_EQUAL(4, merged->GetLeafPaneCount());
+            VERIFY_IS_NOT_NULL(merged->_rootPane->FindPane(destPaneId));
+
+            Log::Comment(L"The destination stays selected.");
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == page->_tabs.GetAt(0));
+
+            Log::Comment(L"The state was one-shot: a second commit does nothing.");
+            VERIFY_IS_FALSE(page->_commitPendingLocalPaneMove());
+        });
+    }
+
+    // A local drop that fails validation before anything is detached must leave
+    // the source tab, and its panes, completely alone.
+    void TabTests::LocalPaneMoveValidationFailureLeavesSourceAlone()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            destPaneId = page->_GetTabImpl(page->_tabs.GetAt(0))->_activePane->Id().value();
+        });
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            const auto destination = page->_tabs.GetAt(0);
+            const auto source = page->_tabs.GetAt(1);
+            const auto sourceTab = page->_GetTabImpl(source);
+
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, sourceTab->GetMinSize(), dropTarget, dragSource);
+
+            page->_tabHoverSwitch.restoreTab = source;
+            page->_tabHoverSwitch.switchedTab = destination;
+            page->_selectTabForDrag(destination, false);
+            page->_UpdateMRUTab(destination);
+            VERIFY_IS_TRUE(page->_mruTabs.GetAt(0) == destination);
+
+            Log::Comment(L"A pane ID that no longer names the target pane is rejected...");
+            auto stale{ dropTarget };
+            VERIFY_IS_TRUE(page->_stashPendingLocalPaneMove(stale, sourceTab));
+            page->_pendingLocalPaneMove->target.paneId = 0xf00d;
+            VERIFY_IS_FALSE(page->_commitPendingLocalPaneMove());
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == source);
+            VERIFY_ARE_EQUAL(winrt::Windows::UI::Xaml::FocusState::Programmatic, sourceTab->_focusState);
+            VERIFY_IS_TRUE(page->_mruTabs.GetAt(0) == source);
+
+            Log::Comment(L"...and so is a destination tab that has gone away.");
+            VERIFY_IS_TRUE(page->_stashPendingLocalPaneMove(dropTarget, sourceTab));
+            page->_pendingLocalPaneMove->target.tab = {};
+            VERIFY_IS_FALSE(page->_commitPendingLocalPaneMove());
+
+            Log::Comment(L"Nothing was detached: both tabs and all their panes are intact.");
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            VERIFY_ARE_EQUAL(2, page->_GetTabImpl(page->_tabs.GetAt(0))->GetLeafPaneCount());
+            VERIFY_ARE_EQUAL(1, page->_GetTabImpl(page->_tabs.GetAt(1))->GetLeafPaneCount());
+            VERIFY_IS_NOT_NULL(page->_GetTabImpl(page->_tabs.GetAt(1))->GetRootPane());
+        });
+    }
+
+    // Build the Content actions for a tab the way the cross-window move path
+    // does, including the newTab substitution TerminalWindow performs when the
+    // transfer isn't aimed at a specific tab index. The tab is detached and
+    // removed, exactly as the source window would.
+    IVector<ActionAndArgs> TabTests::_takeTabContentForTransfer(
+        winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
+        const winrt::com_ptr<winrt::TerminalApp::implementation::Tab>& tab)
+    {
+        auto built = tab->BuildStartupActions(BuildStartupKind::Content);
+        auto actions = winrt::single_threaded_vector<ActionAndArgs>(std::move(built));
+        VERIFY_IS_TRUE(actions.Size() > 0);
+
+        const auto& first = actions.GetAt(0);
+        if (first.Action() == ShortcutAction::SplitPane)
+        {
+            const auto splitArgs = first.Args() ? first.Args().try_as<SplitPaneArgs>() : nullptr;
+            ActionAndArgs newAction{ ShortcutAction::NewTab,
+                                     NewTabArgs(splitArgs ? splitArgs.ContentArgs() : nullptr) };
+            actions.SetAt(0, newAction);
+        }
+
+        // This is what the source window does: hand the live content off, then
+        // let go of the tab.
+        page->_DetachTabFromWindow(tab);
+        page->_RemoveTab(*tab);
+        return actions;
+    }
+
+    // The cross-window commit, without a second AppHost: transferred content
+    // arrives as a temporary tab and is merged into the exact target pane.
+    void TabTests::AttachContentMergesRemoteTabIntoTarget()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            destPaneId = page->_GetTabImpl(page->_tabs.GetAt(0))->_activePane->Id().value();
+        });
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+        _splitFocusedTab(page, SplitDirection::Down);
+
+        IVector<ActionAndArgs> actions{ nullptr };
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            const auto remoteTab = page->_GetTabImpl(page->_tabs.GetAt(1));
+            VERIFY_ARE_EQUAL(2, remoteTab->GetLeafPaneCount());
+
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, remoteTab->GetMinSize(), dropTarget, dragSource);
+
+            actions = _takeTabContentForTransfer(page, remoteTab);
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size(), L"The 'remote' tab is gone, exactly as it would be");
+
+            // Snapshot happens after the source is gone, just like a real drop.
+            VERIFY_IS_TRUE(page->_stashPendingRemotePaneMove(dropTarget));
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            page->AttachContent(actions, UINT32_MAX);
+        });
+        Sleep(500);
+
+        TestOnUIThread([&]() {
+            Log::Comment(L"The temporary tab was consumed, not left behind.");
+            VERIFY_ARE_EQUAL(1u, page->_tabs.Size());
+
+            const auto merged = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_ARE_EQUAL(4, merged->GetLeafPaneCount());
+            VERIFY_IS_NOT_NULL(merged->_rootPane->FindPane(destPaneId));
+
+            Log::Comment(L"And the pending state is gone.");
+            VERIFY_IS_FALSE(page->_takePendingRemotePaneMove().has_value());
+        });
+    }
+
+    // If the destination is no longer valid by the time the transferred content
+    // arrives, it stays a normal tab. It must never be dropped on the floor.
+    void TabTests::RemoteLateFailureLeavesContentAsNormalTab()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            destPaneId = page->_GetTabImpl(page->_tabs.GetAt(0))->_activePane->Id().value();
+        });
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        IVector<ActionAndArgs> actions{ nullptr };
+        TestOnUIThread([&]() {
+            const auto remoteTab = page->_GetTabImpl(page->_tabs.GetAt(1));
+
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, remoteTab->GetMinSize(), dropTarget, dragSource);
+
+            actions = _takeTabContentForTransfer(page, remoteTab);
+            VERIFY_IS_TRUE(page->_stashPendingRemotePaneMove(dropTarget));
+
+            // The destination pane goes away between the drop and the commit.
+            page->_pendingRemotePaneMove->target.paneId = 0xf00d;
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            page->AttachContent(actions, UINT32_MAX);
+        });
+        Sleep(500);
+
+        TestOnUIThread([&]() {
+            Log::Comment(L"The content is still here, as a standalone tab.");
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            VERIFY_ARE_EQUAL(2, page->_GetTabImpl(page->_tabs.GetAt(0))->GetLeafPaneCount());
+            VERIFY_ARE_EQUAL(1, page->_GetTabImpl(page->_tabs.GetAt(1))->GetLeafPaneCount());
+            VERIFY_IS_FALSE(page->_takePendingRemotePaneMove().has_value());
+        });
+    }
+
+    // A transferred tab that unexpectedly resolves to Settings is left alone.
+    void TabTests::SettingsTabRejectedAsPaneDropSourceAtCommit()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            const auto destination = page->_GetTabImpl(page->_tabs.GetAt(0));
+            destPaneId = destination->_activePane->Id().value();
+            VERIFY_IS_TRUE(page->_tabSupportsPaneDrop(destination));
+        });
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, { 1, 1 }, dropTarget, dragSource);
+            VERIFY_IS_TRUE(page->_stashPendingRemotePaneMove(dropTarget));
+        });
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+
+            const auto settingsTab = page->_tabs.GetAt(1);
+            page->_settingsTab = settingsTab;
+            const auto settingsImpl = page->_GetTabImpl(settingsTab);
+            VERIFY_IS_FALSE(page->_tabSupportsPaneDrop(settingsImpl));
+
+            auto pending = page->_takePendingRemotePaneMove();
+            VERIFY_IS_TRUE(pending.has_value());
+            VERIFY_IS_FALSE(page->_commitPendingRemotePaneMove(*pending));
+
+            Log::Comment(L"The defensive remote check leaves Settings as the tracked standalone tab.");
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            VERIFY_IS_TRUE(page->_settingsTab == settingsTab);
+            VERIFY_IS_NOT_NULL(settingsImpl->GetRootPane());
+        });
+    }
+
+    // A target that becomes the Settings tab after drop acceptance is rejected.
+    void TabTests::SettingsTabRejectedAsPaneDropDestinationAtCommit()
+    {
+        auto page = _commonSetup();
+
+        uint32_t destPaneId = 0;
+        TestOnUIThread([&]() {
+            destPaneId = page->_GetTabImpl(page->_tabs.GetAt(0))->_activePane->Id().value();
+        });
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            const auto destination = page->_tabs.GetAt(0);
+            const auto destinationImpl = page->_GetTabImpl(destination);
+
+            winrt::TerminalApp::implementation::TerminalPage::PaneDropTarget dropTarget{};
+            winrt::TerminalApp::implementation::TerminalPage::PaneDragSource dragSource{};
+            _makeDropTarget(page, 0, destPaneId, SplitDirection::Down, { 1, 1 }, dropTarget, dragSource);
+            VERIFY_IS_TRUE(page->_stashPendingRemotePaneMove(dropTarget));
+
+            page->_settingsTab = destination;
+            VERIFY_IS_FALSE(page->_tabSupportsPaneDrop(destinationImpl));
+        });
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+
+            auto pending = page->_takePendingRemotePaneMove();
+            VERIFY_IS_TRUE(pending.has_value());
+            VERIFY_IS_FALSE(page->_commitPendingRemotePaneMove(*pending));
+
+            const auto destination = page->_GetTabImpl(page->_tabs.GetAt(0));
+            const auto transferred = page->_GetTabImpl(page->_tabs.GetAt(1));
+            VERIFY_ARE_EQUAL(2, destination->GetLeafPaneCount());
+            VERIFY_ARE_EQUAL(1, transferred->GetLeafPaneCount());
+            VERIFY_IS_TRUE(page->_settingsTab == page->_tabs.GetAt(0));
+        });
+    }
+
+    // The hover-preview state machine: what a drag that ends without a drop puts
+    // back, and what it must leave alone.
+    void TabTests::TabHoverSwitchRestoreSemantics()
+    {
+        auto page = _commonSetup();
+
+        TestOnUIThread([&]() {
+            NewTerminalArgs newTerminalArgs{ 0 };
+            page->_OpenNewTab(newTerminalArgs);
+        });
+        Sleep(250);
+
+        TestOnUIThread([&]() {
+            VERIFY_ARE_EQUAL(2u, page->_tabs.Size());
+            const auto first = page->_tabs.GetAt(0);
+            const auto second = page->_tabs.GetAt(1);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == second, L"The tab we just opened is the selected one");
+
+            Log::Comment(L"Previewing a tab shows it...");
+            page->_tabHoverSwitch.restoreTab = second;
+            page->_tabHoverSwitch.switchedTab = first;
+            page->_selectTabForDrag(first, false);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == first);
+
+            Log::Comment(L"...and ending the drag puts the pre-hover tab back.");
+            page->_endPaneDrag(true, false);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == second);
+            VERIFY_IS_TRUE(page->_tabHoverSwitch.switchedTab == nullptr);
+            VERIFY_IS_TRUE(page->_tabHoverSwitch.restoreTab == nullptr);
+            VERIFY_IS_FALSE(page->_paneDropTarget.has_value());
+        });
+
+        TestOnUIThread([&]() {
+            const auto first = page->_tabs.GetAt(0);
+            const auto second = page->_tabs.GetAt(1);
+
+            Log::Comment(L"A drop that committed against the preview is never rolled back.");
+            page->_selectTabForDrag(first, false);
+            page->_tabHoverSwitch.restoreTab = second;
+            page->_tabHoverSwitch.switchedTab = first;
+            page->_markTabHoverDropCommitted();
+            page->_endPaneDrag(true, false);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == first);
+
+            Log::Comment(L"A drag that ends with restoreSelection false leaves the preview in place.");
+            page->_selectTabForDrag(second, false);
+            page->_tabHoverSwitch.restoreTab = first;
+            page->_tabHoverSwitch.switchedTab = second;
+            page->_endPaneDrag(false);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == second);
+
+            Log::Comment(L"Forgetting the tab we'd restore drops the restore entirely.");
+            page->_selectTabForDrag(first, false);
+            page->_tabHoverSwitch.restoreTab = second;
+            page->_tabHoverSwitch.switchedTab = first;
+            page->_forgetTabInPaneDragState(second);
+            VERIFY_IS_TRUE(page->_tabHoverSwitch.restoreTab == nullptr);
+            page->_endPaneDrag(true, false);
+            VERIFY_IS_TRUE(page->_GetFocusedTab() == first);
+        });
+    }
+
+    // The leak guard is the only backstop a *target* window has for a drag that
+    // simply stops existing. The source window gets TabDragCompleted, so it must
+    // not arm one that could expire mid-drag.
+    void TabTests::TabDragLeakGuardArming()
+    {
+        auto page = _commonSetup();
+
+        TestOnUIThread([&]() {
+            page->_stashed.dragId = 7;
+            page->_tabHoverSwitch.dragId = 7;
+            page->_tabHoverSwitch.sourceWindowId = page->_WindowProperties.WindowId();
+
+            Log::Comment(L"A drag that started here never arms the guard.");
+            page->_refreshTabDragLeakGuard();
+            VERIFY_IS_FALSE(page->_tabDragLeakGuardTimer.IsEnabled());
+
+            Log::Comment(L"A drag from another window does, and stays armed across refreshes.");
+            page->_tabHoverSwitch.sourceWindowId = page->_WindowProperties.WindowId() + 1;
+            page->_refreshTabDragLeakGuard();
+            VERIFY_IS_TRUE(page->_tabDragLeakGuardTimer.IsEnabled());
+            page->_refreshTabDragLeakGuard();
+            VERIFY_IS_TRUE(page->_tabDragLeakGuardTimer.IsEnabled());
+
+            Log::Comment(L"A committed drop disarms it, because the drag is over.");
+            page->_markTabHoverDropCommitted();
+            VERIFY_IS_FALSE(page->_tabDragLeakGuardTimer.IsEnabled());
+
+            Log::Comment(L"So does ending the drag.");
+            page->_tabHoverSwitch.sourceWindowId = page->_WindowProperties.WindowId() + 1;
+            page->_refreshTabDragLeakGuard();
+            VERIFY_IS_TRUE(page->_tabDragLeakGuardTimer.IsEnabled());
+            page->_endPaneDrag(false);
+            VERIFY_IS_FALSE(page->_tabDragLeakGuardTimer.IsEnabled());
+        });
+    }
+
+    // Detaching a whole multi-pane tree raises Detached for the parent panes
+    // too, and those have no pane ID. That must not throw.
+    void TabTests::DetachRootOfNestedTreeDoesNotThrow()
+    {
+        auto page = _commonSetup();
+
+        _splitFocusedTab(page, SplitDirection::Right);
+        _splitFocusedTab(page, SplitDirection::Down);
+        _splitFocusedTab(page, SplitDirection::Right);
+
+        TestOnUIThread([&]() {
+            const auto tab = page->_GetTabImpl(page->_tabs.GetAt(0));
+            VERIFY_ARE_EQUAL(4, tab->GetLeafPaneCount());
+            VERIFY_IS_TRUE(tab->_rootPane != nullptr && !tab->_rootPane->_IsLeaf());
+
+            const auto root = tab->DetachRoot();
+            VERIFY_IS_NOT_NULL(root);
+
+            auto leaves = 0;
+            root->WalkTree([&](const auto& p) {
+                if (p->_IsLeaf())
+                {
+                    leaves++;
+                }
+            });
+            VERIFY_ARE_EQUAL(4, leaves, L"Every leaf survived the detach");
         });
     }
 

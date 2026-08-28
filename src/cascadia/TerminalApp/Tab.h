@@ -34,6 +34,10 @@ namespace winrt::TerminalApp::implementation
         std::shared_ptr<Pane> DetachRoot();
         std::shared_ptr<Pane> DetachPane();
         void AttachPane(std::shared_ptr<Pane> pane);
+        bool AttachPane(std::shared_ptr<Pane> pane,
+                        const std::shared_ptr<Pane>& target,
+                        const winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction,
+                        const float splitSize);
 
         void AttachColorPicker(winrt::TerminalApp::ColorPickupFlyout& colorPicker);
 
@@ -49,9 +53,15 @@ namespace winrt::TerminalApp::implementation
         void ActivateBellIndicatorTimer();
 
         float CalcSnappedDimension(const bool widthOrHeight, const float dimension) const;
+        winrt::Windows::Foundation::Size GetMinSize() const;
         std::optional<winrt::Microsoft::Terminal::Settings::Model::SplitDirection> PreCalculateCanSplit(winrt::Microsoft::Terminal::Settings::Model::SplitDirection splitType,
                                                                                                         const float splitSize,
                                                                                                         winrt::Windows::Foundation::Size availableSpace) const;
+        std::optional<winrt::Microsoft::Terminal::Settings::Model::SplitDirection> PreCalculateCanSplit(const std::shared_ptr<Pane>& target,
+                                                                                                        winrt::Microsoft::Terminal::Settings::Model::SplitDirection splitType,
+                                                                                                        const float splitSize,
+                                                                                                        winrt::Windows::Foundation::Size availableSpace,
+                                                                                                        const std::optional<winrt::Windows::Foundation::Size> newPaneMinSize) const;
 
         bool ResizePane(const winrt::Microsoft::Terminal::Settings::Model::ResizeDirection& direction);
         bool NavigateFocus(const winrt::Microsoft::Terminal::Settings::Model::FocusDirection& direction);
@@ -224,6 +234,12 @@ namespace winrt::TerminalApp::implementation
         void _DetachEventHandlersFromContent(const uint32_t paneId);
         void _AttachEventHandlersToContent(const uint32_t paneId, const winrt::TerminalApp::IPaneContent& content);
         void _AttachEventHandlersToPane(std::shared_ptr<Pane> pane);
+        void _AdoptIncomingPaneTree(const std::shared_ptr<Pane>& pane);
+        void _FinishSplit(const std::shared_ptr<Pane>& splitPane,
+                          const std::shared_ptr<Pane>& original,
+                          const std::shared_ptr<Pane>& newPane,
+                          const std::optional<uint32_t>& previousId,
+                          const std::shared_ptr<Pane>& focusTarget);
 
         void _UpdateActivePane(std::shared_ptr<Pane> pane);
         void _UpdateMenuItemStates();

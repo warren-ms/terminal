@@ -17,6 +17,9 @@
     <ClCompile Include="Pane.LayoutSizeNode.cpp">
       <Filter>pane</Filter>
     </ClCompile>
+    <ClCompile Include="PaneDragDrop.cpp">
+      <Filter>pane</Filter>
+    </ClCompile>
     <ClCompile Include="AppCommandlineArgs.cpp" />
     <ClCompile Include="Commandline.cpp" />
     <ClCompile Include="DebugTapConnection.cpp" />
@@ -40,6 +43,9 @@
       <Filter>app</Filter>
     </ClInclude>
     <ClInclude Include="Pane.h">
+      <Filter>pane</Filter>
+    </ClInclude>
+    <ClInclude Include="PaneDropZone.h">
       <Filter>pane</Filter>
     </ClInclude>
     <ClInclude Include="AppCommandlineArgs.h" />

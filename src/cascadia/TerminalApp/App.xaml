@@ -195,6 +195,13 @@
 
                             <SolidColorBrush x:Key="BroadcastPaneBorderColor"
                                              Color="{StaticResource SystemAccentColorDark2}" />
+
+                            <SolidColorBrush x:Key="PaneDropTargetBorderColor"
+                                             Color="{StaticResource SystemAccentColorDark2}" />
+
+                            <SolidColorBrush x:Key="PaneDropPreviewColor"
+                                             Opacity="0.35"
+                                             Color="{StaticResource SystemAccentColorDark2}" />
                         </ResourceDictionary>
 
                         <ResourceDictionary x:Key="Light">
@@ -213,6 +220,13 @@
                                              Color="#ffffff" />
 
                             <SolidColorBrush x:Key="BroadcastPaneBorderColor"
+                                             Color="{StaticResource SystemAccentColorLight2}" />
+
+                            <SolidColorBrush x:Key="PaneDropTargetBorderColor"
+                                             Color="{StaticResource SystemAccentColorLight2}" />
+
+                            <SolidColorBrush x:Key="PaneDropPreviewColor"
+                                             Opacity="0.35"
                                              Color="{StaticResource SystemAccentColorLight2}" />
                         </ResourceDictionary>
 
@@ -236,6 +250,13 @@
                                             ResourceKey="SystemControlBackgroundBaseLowBrush" />
 
                             <SolidColorBrush x:Key="BroadcastPaneBorderColor"
+                                             Color="{StaticResource SystemColorHighlightColor}" />
+
+                            <SolidColorBrush x:Key="PaneDropTargetBorderColor"
+                                             Color="{StaticResource SystemColorHighlightColor}" />
+
+                            <SolidColorBrush x:Key="PaneDropPreviewColor"
+                                             Opacity="0.35"
                                              Color="{StaticResource SystemColorHighlightColor}" />
                         </ResourceDictionary>
 

@@ -441,6 +441,20 @@ namespace winrt::TerminalApp::implementation
         _tabView.TabStripDrop({ this, &TerminalPage::_onTabStripDrop });
         _tabView.TabDroppedOutside({ this, &TerminalPage::_onTabDroppedOutside });
 
+        // The pane area is a drop target for our own tab drags. Drag events from
+        // separators, borders and pane content all bubble up to this Grid, which
+        // covers the whole area, so one set of handlers here is enough. Only our
+        // own drags are ever acted on; anything else (files, text) is left to
+        // bubble up from TermControl untouched.
+        if (canDragDrop)
+        {
+            _tabContent.AllowDrop(true);
+            _tabContent.DragEnter({ this, &TerminalPage::_onTabContentDragEnter });
+            _tabContent.DragOver({ this, &TerminalPage::_onTabContentDragOver });
+            _tabContent.DragLeave({ this, &TerminalPage::_onTabContentDragLeave });
+            _tabContent.Drop({ this, &TerminalPage::_onTabContentDrop });
+        }
+
         _CreateNewTabFlyout();
 
         _UpdateTabWidthMode();
@@ -2864,6 +2878,20 @@ namespace winrt::TerminalApp::implementation
                 _TryMoveTab(source, tabIndex);
             }
             // else: This shouldn't really be possible, because the tab we _just_ opened should be active.
+        }
+
+        // If this transfer was the tail of a pane drop from another window, the
+        // content is now sitting in a temporary tab of ours. Merge it into the
+        // pane the user actually aimed at. This runs last, and only ever after
+        // every action above has been applied.
+        if (auto pendingRemote{ _takePendingRemotePaneMove() })
+        {
+            if (!_commitPendingRemotePaneMove(*pendingRemote))
+            {
+                // The content is here, just as a normal tab. Don't undo the
+                // selection on top of that.
+                _endPaneDrag(false);
+            }
         }
     }
 
@@ -5319,6 +5347,24 @@ namespace winrt::TerminalApp::implementation
             // will eat focus.
             _paneResources.broadcastBorderBrush = SolidColorBrush{ Colors::Black() };
         }
+
+        // The pane-drop overlay's outline and fill. These are only ever drawn
+        // over a live pane while a drag is in flight, so the focused border
+        // brush is a safe fallback for either of them.
+        const auto lookupOverlayBrush = [&](const std::wstring_view key) {
+            const auto boxedKey = winrt::box_value(key);
+            if (res.HasKey(boxedKey))
+            {
+                // MAKE SURE TO USE ThemeLookup
+                if (const auto brush{ ThemeLookup(res, requestedTheme, boxedKey).try_as<winrt::Windows::UI::Xaml::Media::SolidColorBrush>() })
+                {
+                    return brush;
+                }
+            }
+            return _paneResources.focusedBorderBrush;
+        };
+        _paneResources.dropTargetBorderBrush = lookupOverlayBrush(L"PaneDropTargetBorderColor");
+        _paneResources.dropPreviewBrush = lookupOverlayBrush(L"PaneDropPreviewColor");
     }
 
     void TerminalPage::_adjustProcessPriority() const
@@ -6010,14 +6056,10 @@ namespace winrt::TerminalApp::implementation
             _stashed.dragOffset.X = cursorPos.x * inverseScale;
             _stashed.dragOffset.Y = cursorPos.y * inverseScale;
 
-            // Into the DataPackage, let's stash our own window ID.
-            const auto id{ _WindowProperties.WindowId() };
-
-            // Get our PID
-            const auto pid{ GetCurrentProcessId() };
-
-            e.Data().Properties().Insert(L"windowId", winrt::box_value(id));
-            e.Data().Properties().Insert(L"pid", winrt::box_value<uint32_t>(pid));
+            // Into the DataPackage, let's stash our own window ID, plus - if
+            // this tab could become a pane somewhere - everything a pane-area
+            // drop target needs to validate itself against it.
+            _stashed.dragId = _describeTabDrag(e.Data(), tabImpl);
             e.Data().RequestedOperation(DataPackageOperation::Move);
 
             // The next thing that will happen:
@@ -6038,9 +6080,9 @@ namespace winrt::TerminalApp::implementation
         // We must mark that we can accept the drag/drop. The system will never
         // call TabStripDrop on us if we don't indicate that we're willing.
         const auto& props{ e.DataView().Properties() };
-        if (props.HasKey(L"windowId") &&
-            props.HasKey(L"pid") &&
-            (winrt::unbox_value_or<uint32_t>(props.TryLookup(L"pid"), 0u) == GetCurrentProcessId()))
+        if (props.HasKey(TabDragWindowIdKey) &&
+            props.HasKey(TabDragPidKey) &&
+            (winrt::unbox_value_or<uint32_t>(props.TryLookup(TabDragPidKey), 0u) == GetCurrentProcessId()))
         {
             e.AcceptedOperation(DataPackageOperation::Move);
         }
@@ -6049,6 +6091,14 @@ namespace winrt::TerminalApp::implementation
         // width of the TabView artificially, to make room for the new tab item.
         // However, we'll never get a message that the tab left the tab view
         // (without being dropped). So there's no good way to resize back down.
+
+        // If this is one of our own tab drags, keep the hover-switch timer
+        // aimed at whatever tab is under the pointer right now.
+        if (const auto source{ _paneDragSourceFromDataView(e.DataView()) })
+        {
+            _updateTabHoverSwitch(*source, e);
+            _refreshTabDragLeakGuard();
+        }
     }
 
     // Method Description:
@@ -6058,8 +6108,13 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_onTabStripDrop(winrt::Windows::Foundation::IInspectable /*sender*/,
                                        winrt::Windows::UI::Xaml::DragEventArgs e)
     {
+        // The user dropped on the tab strip, so this is a plain tab move. Stop
+        // the hover machinery, but don't restore the pre-hover selection: the
+        // tab-move path below picks the selection itself, and we'd fight it.
+        _endPaneDrag(false);
+
         // Get the PID and make sure it is the same as ours.
-        if (const auto& pidObj{ e.DataView().Properties().TryLookup(L"pid") })
+        if (const auto& pidObj{ e.DataView().Properties().TryLookup(TabDragPidKey) })
         {
             const auto pid{ winrt::unbox_value_or<uint32_t>(pidObj, 0u) };
             if (pid != GetCurrentProcessId())
@@ -6074,7 +6129,7 @@ namespace winrt::TerminalApp::implementation
             return;
         }
 
-        const auto& windowIdObj{ e.DataView().Properties().TryLookup(L"windowId") };
+        const auto& windowIdObj{ e.DataView().Properties().TryLookup(TabDragWindowIdKey) };
         if (windowIdObj == nullptr)
         {
             // No windowId? Bail.
@@ -6148,6 +6203,13 @@ namespace winrt::TerminalApp::implementation
         // force the creation of a new window.
 
         if (!_stashed.draggedTab)
+        {
+            return;
+        }
+
+        // An accepted content-area Move suppresses this event, but don't rely
+        // on that alone: tearing the tab out now would race the posted commit.
+        if (_pendingLocalPaneMove)
         {
             return;
         }

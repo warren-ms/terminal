@@ -66,6 +66,27 @@
         </Grid>
 
         <!--
+            Drop-target visuals for dragging a tab into the pane area. This is a
+            sibling of TabContent rather than a child of it, because switching
+            tabs replaces TabContent's children. It must never participate in
+            hit testing, or it would eat the drag events it's describing.
+        -->
+        <Canvas x:Name="PaneDropOverlay"
+                x:Load="False"
+                Grid.Row="2"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                IsHitTestVisible="False"
+                Visibility="Collapsed">
+            <Border x:Name="PaneDropTargetOutline"
+                    BorderThickness="2"
+                    IsHitTestVisible="False" />
+            <Border x:Name="PaneDropPreview"
+                    BorderThickness="1"
+                    IsHitTestVisible="False" />
+        </Canvas>
+
+        <!--
             GH#12775 et. al: After switching to ControlsV2, it seems that
             delay-loading a dialog causes the ContentDialog to be assigned a
             Height equal to its content size. If we DON'T assign the

@@ -532,6 +532,9 @@ namespace winrt::TerminalApp::implementation
             _stashed.draggedTab = nullptr;
         }
 
+        // Don't leave a dangling hover-switch target or pending drop behind.
+        _forgetTabInPaneDragState(tab);
+
         _tabs.RemoveAt(tabIndex);
         _tabView.TabItems().RemoveAt(tabIndex);
         _UpdateTabIndices();
@@ -1112,8 +1115,13 @@ namespace winrt::TerminalApp::implementation
             // When the tab switcher is eventually dismissed, the focus will
             // get tossed back to the focused terminal control, so we don't
             // need to worry about focus getting lost.
+            //
+            // A drag hovering a tab header previews that tab the same way, and
+            // for the same reason: the drag owns the pointer, and stealing
+            // focus mid-drag would be visible and wrong. The pre-hover tab is
+            // restored (or the drop commits) when the drag ends.
             const auto p = CommandPaletteElement();
-            if (!p || p.Visibility() != Visibility::Visible)
+            if (!_previewingTabSelection && (!p || p.Visibility() != Visibility::Visible))
             {
                 tab.Focus(FocusState::Programmatic);
                 _UpdateMRUTab(tab);
@@ -1251,6 +1259,10 @@ namespace winrt::TerminalApp::implementation
         auto& from{ _rearrangeFrom };
         auto& to{ _rearrangeTo };
 
+        // If the tab was reordered into the strip, that drop already decided
+        // what should be selected, so don't restore the pre-hover tab over it.
+        const auto tabWasReordered{ to.has_value() };
+
         if (from.has_value() && to.has_value() && to != from)
         {
             try
@@ -1275,6 +1287,25 @@ namespace winrt::TerminalApp::implementation
 
         from = std::nullopt;
         to = std::nullopt;
+
+        // This only ever fires on the drag SOURCE, and always before
+        // TabDroppedOutside, so it's the reliable cleanup point for a drag that
+        // started here. A destination in another window may never get an
+        // equivalent event - that's what the leak guard timer is for.
+        // NOTE: don't remove tabs from here. A same-window pane drop is
+        // committed from the dispatcher, after this has finished unwinding and
+        // WinUI has released the container it was dragging.
+        if (_pendingLocalPaneMove)
+        {
+            // The commit owns the hover state: it decides whether the previewed
+            // destination becomes the real selection or gets rolled back. Only
+            // the preview goes away here.
+            _clearPaneDropState();
+            _postPendingLocalPaneMove();
+            return;
+        }
+
+        _endPaneDrag(!tabWasReordered);
     }
 
     void TerminalPage::_DismissTabContextMenus()

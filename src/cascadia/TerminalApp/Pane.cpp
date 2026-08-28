@@ -2093,6 +2093,9 @@ void Pane::_SetupEntranceAnimation()
 // - target: The Pane we're attempting to split.
 // - splitType: The direction we're attempting to split in.
 // - availableSpace: The theoretical space that's available for this pane to be able to split.
+// - newPaneMinSize: The minimum size of the pane tree that will be placed into the
+//   new half of the split. If omitted, we assume the new pane is like the target
+//   and use the target's own minimum size.
 // Return Value:
 // - nullopt if the target is not found, or if there is not enough space to fit.
 //   Otherwise will return the "real split direction" (converting automatic splits),
@@ -2100,7 +2103,8 @@ void Pane::_SetupEntranceAnimation()
 std::optional<std::optional<SplitDirection>> Pane::PreCalculateCanSplit(const std::shared_ptr<Pane> target,
                                                                         SplitDirection splitType,
                                                                         const float splitSize,
-                                                                        const winrt::Windows::Foundation::Size availableSpace) const
+                                                                        const winrt::Windows::Foundation::Size availableSpace,
+                                                                        const std::optional<winrt::Windows::Foundation::Size> newPaneMinSize) const
 {
     if (target.get() == this)
     {
@@ -2108,7 +2112,13 @@ std::optional<std::optional<SplitDirection>> Pane::PreCalculateCanSplit(const st
         const auto secondPercent = splitSize;
         // If this pane is the pane we're looking for, use
         // the available space to calculate which direction to split in.
-        const auto minSize = _GetMinSize();
+        const auto minSize = GetMinSize();
+        // The target keeps the first half of the split, and whatever we're
+        // splitting in gets the second half. If the caller didn't tell us how
+        // big the new pane is, then it's a copy of the target, which we already
+        // know fits in the space the target has.
+        const auto newMinSize = newPaneMinSize.value_or(minSize);
+        const auto checkNewPaneFitsUnsplitAxis = newPaneMinSize.has_value();
 
         if (splitType == SplitDirection::Automatic)
         {
@@ -2120,8 +2130,11 @@ std::optional<std::optional<SplitDirection>> Pane::PreCalculateCanSplit(const st
             const auto widthMinusSeparator = availableSpace.Width - CombinedPaneBorderSize;
             const auto newFirstWidth = widthMinusSeparator * firstPercent;
             const auto newSecondWidth = widthMinusSeparator * secondPercent;
+            // The new pane isn't split along the height, so it needs to fit in
+            // all the height that's available.
+            const auto newPaneFitsHeight = !checkNewPaneFitsUnsplitAxis || newMinSize.Height <= availableSpace.Height;
 
-            return newFirstWidth > minSize.Width && newSecondWidth > minSize.Width ? std::optional{ splitType } : std::nullopt;
+            return newPaneFitsHeight && newFirstWidth > minSize.Width && newSecondWidth > newMinSize.Width ? std::optional{ splitType } : std::nullopt;
         }
 
         else if (splitType == SplitDirection::Up || splitType == SplitDirection::Down)
@@ -2129,8 +2142,11 @@ std::optional<std::optional<SplitDirection>> Pane::PreCalculateCanSplit(const st
             const auto heightMinusSeparator = availableSpace.Height - CombinedPaneBorderSize;
             const auto newFirstHeight = heightMinusSeparator * firstPercent;
             const auto newSecondHeight = heightMinusSeparator * secondPercent;
+            // The new pane isn't split along the width, so it needs to fit in
+            // all the width that's available.
+            const auto newPaneFitsWidth = !checkNewPaneFitsUnsplitAxis || newMinSize.Width <= availableSpace.Width;
 
-            return newFirstHeight > minSize.Height && newSecondHeight > minSize.Height ? std::optional{ splitType } : std::nullopt;
+            return newPaneFitsWidth && newFirstHeight > minSize.Height && newSecondHeight > newMinSize.Height ? std::optional{ splitType } : std::nullopt;
         }
     }
     else if (_IsLeaf())
@@ -2158,8 +2174,8 @@ std::optional<std::optional<SplitDirection>> Pane::PreCalculateCanSplit(const st
                                       (availableSpace.Height - firstHeight) - PaneBorderSize :
                                       availableSpace.Height;
 
-        const auto firstResult = _firstChild->PreCalculateCanSplit(target, splitType, splitSize, { firstWidth, firstHeight });
-        return firstResult.has_value() ? firstResult : _secondChild->PreCalculateCanSplit(target, splitType, splitSize, { secondWidth, secondHeight });
+        const auto firstResult = _firstChild->PreCalculateCanSplit(target, splitType, splitSize, { firstWidth, firstHeight }, newPaneMinSize);
+        return firstResult.has_value() ? firstResult : _secondChild->PreCalculateCanSplit(target, splitType, splitSize, { secondWidth, secondHeight }, newPaneMinSize);
     }
 
     // We should not possibly be getting here - both the above branches should
@@ -2649,7 +2665,7 @@ Pane::SnapSizeResult Pane::_CalcSnappedDimension(const bool widthOrHeight, const
 
         // If we're a leaf pane, align to the grid of controlling terminal
 
-        const auto minSize = _GetMinSize();
+        const auto minSize = GetMinSize();
         const auto minDimension = widthOrHeight ? minSize.Width : minSize.Height;
 
         if (dimension <= minDimension)
@@ -2856,7 +2872,7 @@ void Pane::_AdvanceSnappedDimension(const bool widthOrHeight, LayoutSizeNode& si
 // Return Value:
 // - The minimum size that this pane can be resized to and still have a visible
 //   character.
-Size Pane::_GetMinSize() const
+Size Pane::GetMinSize() const
 {
     if (_IsLeaf())
     {
@@ -2873,8 +2889,8 @@ Size Pane::_GetMinSize() const
     }
     else
     {
-        const auto firstSize = _firstChild->_GetMinSize();
-        const auto secondSize = _secondChild->_GetMinSize();
+        const auto firstSize = _firstChild->GetMinSize();
+        const auto secondSize = _secondChild->GetMinSize();
 
         const auto minWidth = _splitState == SplitState::Vertical ?
                                   firstSize.Width + secondSize.Width :
@@ -2896,7 +2912,7 @@ Size Pane::_GetMinSize() const
 // - Root node of built tree that matches this pane.
 Pane::LayoutSizeNode Pane::_CreateMinSizeTree(const bool widthOrHeight) const
 {
-    const auto size = _GetMinSize();
+    const auto size = GetMinSize();
     LayoutSizeNode node(widthOrHeight ? size.Width : size.Height);
     if (!_IsLeaf())
     {
@@ -2918,8 +2934,8 @@ Pane::LayoutSizeNode Pane::_CreateMinSizeTree(const bool widthOrHeight) const
 // - split position (value in range <0.0, 1.0>)
 float Pane::_ClampSplitPosition(const bool widthOrHeight, const float requestedValue, const float totalSize) const
 {
-    const auto firstMinSize = _firstChild->_GetMinSize();
-    const auto secondMinSize = _secondChild->_GetMinSize();
+    const auto firstMinSize = _firstChild->GetMinSize();
+    const auto secondMinSize = _secondChild->GetMinSize();
 
     const auto firstMinDimension = widthOrHeight ? firstMinSize.Width : firstMinSize.Height;
     const auto secondMinDimension = widthOrHeight ? secondMinSize.Width : secondMinSize.Height;

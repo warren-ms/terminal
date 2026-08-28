@@ -57,6 +57,10 @@ struct PaneResources
     winrt::Windows::UI::Xaml::Media::SolidColorBrush focusedBorderBrush{ nullptr };
     winrt::Windows::UI::Xaml::Media::SolidColorBrush unfocusedBorderBrush{ nullptr };
     winrt::Windows::UI::Xaml::Media::SolidColorBrush broadcastBorderBrush{ nullptr };
+    // The outline around the pane a tab drag would drop onto, and the fill of
+    // the half of it the dropped tree would take.
+    winrt::Windows::UI::Xaml::Media::SolidColorBrush dropTargetBorderBrush{ nullptr };
+    winrt::Windows::UI::Xaml::Media::SolidColorBrush dropPreviewBrush{ nullptr };
 };
 
 class Pane : public std::enable_shared_from_this<Pane>
@@ -124,10 +128,12 @@ public:
                                                                   std::shared_ptr<Pane> pane);
     bool ToggleSplitOrientation();
     float CalcSnappedDimension(const bool widthOrHeight, const float dimension) const;
+    winrt::Windows::Foundation::Size GetMinSize() const;
     std::optional<std::optional<winrt::Microsoft::Terminal::Settings::Model::SplitDirection>> PreCalculateCanSplit(const std::shared_ptr<Pane> target,
                                                                                                                    winrt::Microsoft::Terminal::Settings::Model::SplitDirection splitType,
                                                                                                                    const float splitSize,
-                                                                                                                   const winrt::Windows::Foundation::Size availableSpace) const;
+                                                                                                                   const winrt::Windows::Foundation::Size availableSpace,
+                                                                                                                   const std::optional<winrt::Windows::Foundation::Size> newPaneMinSize = std::nullopt) const;
     void Shutdown();
     void Close();
 
@@ -308,7 +314,6 @@ private:
     SnapChildrenSizeResult _CalcSnappedChildrenSizes(const bool widthOrHeight, const float fullSize) const;
     SnapSizeResult _CalcSnappedDimension(const bool widthOrHeight, const float dimension) const;
     void _AdvanceSnappedDimension(const bool widthOrHeight, LayoutSizeNode& sizeNode) const;
-    winrt::Windows::Foundation::Size _GetMinSize() const;
     LayoutSizeNode _CreateMinSizeTree(const bool widthOrHeight) const;
     float _ClampSplitPosition(const bool widthOrHeight, const float requestedValue, const float totalSize) const;
 

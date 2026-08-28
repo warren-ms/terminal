@@ -653,40 +653,56 @@ namespace winrt::TerminalApp::implementation
     {
         ASSERT_UI_THREAD();
 
-        // Add the new event handlers to the new pane(s)
-        // and update their ids.
-        pane->WalkTree([&](const auto& p) {
-            _AttachEventHandlersToPane(p);
-            if (p->_IsLeaf())
-            {
-                p->Id(_nextPaneId);
-                if (const auto& content{ p->GetContent() })
-                {
-                    _AttachEventHandlersToContent(p->Id().value(), content);
-                }
-                _nextPaneId++;
-            }
-            return false;
-        });
-        pane->EnableBroadcast(_tabStatus.IsInputBroadcastActive());
+        const auto splitPane = _activePane;
+
+        _AdoptIncomingPaneTree(pane);
 
         // Make sure to take the ID before calling Split() - Split() will clear out the active pane's ID
-        const auto activePaneId = _activePane->Id();
+        const auto activePaneId = splitPane->Id();
         // Depending on which direction will be split, the new pane can be
         // either the first or second child, but this will always return the
         // original pane first.
-        auto [original, newPane] = _activePane->Split(splitType, splitSize, pane);
+        auto [original, newPane] = splitPane->Split(splitType, splitSize, pane);
 
+        _FinishSplit(splitPane, original, newPane, activePaneId, nullptr);
+
+        return { original, newPane };
+    }
+
+    // Method Description:
+    // - The bookkeeping every split of one of our panes needs, once the tree
+    //   itself has been rearranged.
+    // Arguments:
+    // - splitPane: the pane that was split. It is now the parent of the split.
+    // - original: the half that kept `splitPane`'s content.
+    // - newPane: the half that the incoming tree went into.
+    // - previousId: `splitPane`'s ID, taken before the split cleared it. Only a
+    //   leaf has one.
+    // - focusTarget: which pane to make active, or nullptr for `newPane`.
+    // Return Value:
+    // - <none>
+    void Tab::_FinishSplit(const std::shared_ptr<Pane>& splitPane,
+                           const std::shared_ptr<Pane>& original,
+                           const std::shared_ptr<Pane>& newPane,
+                           const std::optional<uint32_t>& previousId,
+                           const std::shared_ptr<Pane>& focusTarget)
+    {
         // After split, Close Pane Menu Item should be visible
         _closePaneMenuItem.Visibility(WUX::Visibility::Visible);
 
-        // The active pane has an id if it is a leaf
-        if (activePaneId)
+        // Pass the old id on to the half that kept its content.
+        if (previousId)
         {
-            original->Id(activePaneId.value());
+            original->Id(previousId.value());
         }
 
-        _activePane = original;
+        // The pane we split may or may not have been the active one. If it was,
+        // the half holding its content takes its place until we focus into the
+        // tree we just added.
+        if (_activePane == splitPane)
+        {
+            _activePane = original;
+        }
 
         // Add event handlers to the new panes' GotFocus event. When the pane
         // gains focus, we'll mark it as the new active pane.
@@ -696,9 +712,7 @@ namespace winrt::TerminalApp::implementation
         // splitting panes during startup (from a commandline), then it's
         // possible that the focus events won't propagate immediately. Updating
         // the focus here will give the same effect though.
-        _UpdateActivePane(newPane);
-
-        return { original, newPane };
+        _UpdateActivePane(focusTarget ? focusTarget : newPane);
     }
 
     // Method Description:
@@ -759,15 +773,21 @@ namespace winrt::TerminalApp::implementation
     }
 
     // Method Description:
-    // - Add an arbitrary pane to this tab. This will be added as a split on the
-    //   currently active pane.
+    // - Take ownership of an incoming pane tree: hook up our event handlers,
+    //   hand out fresh pane IDs, and bring it in line with our broadcast state.
+    // - This is everything that has to happen to a foreign tree *before* it is
+    //   spliced into our own, no matter how it gets spliced in.
     // Arguments:
-    // - pane: The pane to add.
+    // - pane: the root of the incoming tree. It may be a single leaf or a whole
+    //   tree of panes.
     // Return Value:
     // - <none>
-    void Tab::AttachPane(std::shared_ptr<Pane> pane)
+    void Tab::_AdoptIncomingPaneTree(const std::shared_ptr<Pane>& pane)
     {
-        ASSERT_UI_THREAD();
+        if (!pane)
+        {
+            return;
+        }
 
         // Add the new event handlers to the new pane(s)
         // and update their ids.
@@ -785,6 +805,21 @@ namespace winrt::TerminalApp::implementation
             }
         });
         pane->EnableBroadcast(_tabStatus.IsInputBroadcastActive());
+    }
+
+    // Method Description:
+    // - Add an arbitrary pane to this tab. This will be added as a split on the
+    //   currently active pane.
+    // Arguments:
+    // - pane: The pane to add.
+    // Return Value:
+    // - <none>
+    void Tab::AttachPane(std::shared_ptr<Pane> pane)
+    {
+        ASSERT_UI_THREAD();
+
+        _AdoptIncomingPaneTree(pane);
+
         // pass the old id to the new child
         const auto previousId = _activePane->Id();
 
@@ -807,6 +842,72 @@ namespace winrt::TerminalApp::implementation
         {
             _UpdateActivePane(focus);
         }
+    }
+
+    // Method Description:
+    // - Add an arbitrary pane tree to this tab, splitting one *exact* pane of
+    //   ours rather than whichever pane happens to be active.
+    // - This is the primitive behind dropping a tab onto a specific pane: the
+    //   caller has already decided which pane and which direction, and that
+    //   decision must not be re-derived from focus.
+    // - The tab must not be zoomed. A zoomed tab has its zoomed pane lifted out
+    //   of the root tree, so splitting anything in it would corrupt the tree.
+    //   Callers commit an unzoom of their own before calling us; we deliberately
+    //   never unzoom as a side effect.
+    // Arguments:
+    // - pane: the root of the tree to add. It may be a single leaf or a whole
+    //   tree, and it must already be detached from wherever it came from.
+    // - target: the leaf of *this* tab to split. Must currently be in our tree.
+    // - direction: the resolved (never Automatic) direction for the new tree.
+    // - splitSize: how much of `target` the new tree takes.
+    // Return Value:
+    // - true if the tree was attached. On false, nothing was mutated and `pane`
+    //   is still the caller's to place.
+    bool Tab::AttachPane(std::shared_ptr<Pane> pane,
+                         const std::shared_ptr<Pane>& target,
+                         const SplitDirection direction,
+                         const float splitSize)
+    {
+        ASSERT_UI_THREAD();
+
+        if (!pane || !target || !_rootPane || direction == SplitDirection::Automatic)
+        {
+            return false;
+        }
+
+        // A zoomed tab isn't showing its real tree. Refuse rather than silently
+        // unzoom - the caller owns that decision.
+        if (_zoomedPane)
+        {
+            return false;
+        }
+
+        // The target has to still be one of our leaves. Everything below here
+        // (the ID hand-off, the active pane, the close-pane menu item) assumes
+        // it, and a stale target is exactly what a drag can hand us.
+        const auto targetId = target->Id();
+        if (!targetId || _rootPane->FindPane(*targetId) != target)
+        {
+            return false;
+        }
+
+        _AdoptIncomingPaneTree(pane);
+
+        // _Split() clears the target's ID as it becomes a parent, so the half
+        // that keeps the original content inherits it. We call _Split() rather
+        // than Split() precisely because Split() would walk to the *focused*
+        // pane instead of the one we were told to use.
+        auto [original, newPane] = target->_Split(direction, splitSize, pane);
+        if (!original || !newPane)
+        {
+            return false;
+        }
+
+        // Focus into the tree we just attached, preferring whichever of its
+        // panes was active before it was detached.
+        _FinishSplit(target, original, newPane, targetId, pane->GetActivePane());
+
+        return true;
     }
 
     // Method Description:
@@ -1521,14 +1622,19 @@ namespace winrt::TerminalApp::implementation
 
                 if (auto tab{ weakThis.get() })
                 {
-                    tab->_DetachEventHandlersFromContent(pane->Id().value());
-
-                    for (auto i = tab->_mruPanes.begin(); i != tab->_mruPanes.end(); ++i)
+                    // Only leaves have IDs, and DetachRoot raises Detached for
+                    // every pane in the tree, parents included.
+                    if (const auto id{ pane->Id() })
                     {
-                        if (*i == pane->Id())
+                        tab->_DetachEventHandlersFromContent(*id);
+
+                        for (auto i = tab->_mruPanes.begin(); i != tab->_mruPanes.end(); ++i)
                         {
-                            tab->_mruPanes.erase(i);
-                            break;
+                            if (*i == *id)
+                            {
+                                tab->_mruPanes.erase(i);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1980,6 +2086,21 @@ namespace winrt::TerminalApp::implementation
     }
 
     // Method Description:
+    // - Get the minimum size of this tab's entire pane tree. This is the size
+    //   that this tab's content would need to be given for every one of its
+    //   panes to still have a visible character.
+    // Arguments:
+    // - <none>
+    // Return Value:
+    // - The minimum size of this tab's pane tree.
+    winrt::Windows::Foundation::Size Tab::GetMinSize() const
+    {
+        ASSERT_UI_THREAD();
+
+        return _rootPane->GetMinSize();
+    }
+
+    // Method Description:
     // - Calculate if a split is possible with the given direction and size.
     // - Converts Automatic splits to an appropriate direction depending on space.
     // Arguments:
@@ -1995,7 +2116,40 @@ namespace winrt::TerminalApp::implementation
     {
         ASSERT_UI_THREAD();
 
-        return _rootPane->PreCalculateCanSplit(_activePane, splitType, splitSize, availableSpace).value_or(std::nullopt);
+        return PreCalculateCanSplit(_activePane, splitType, splitSize, availableSpace, std::nullopt);
+    }
+
+    // Method Description:
+    // - Calculate if a split of an explicit pane in this tab is possible with the
+    //   given direction and size, given that the new half of the split will be
+    //   filled with a pane tree of its own.
+    // - Converts Automatic splits to an appropriate direction depending on space.
+    // Arguments:
+    // - target: the pane in this tab that would be split.
+    // - splitType: what direction to split.
+    // - splitSize: how big the new split should be.
+    // - availableSpace: how much space there is to work with.
+    // - newPaneMinSize: the minimum size of the pane tree that would be placed
+    //   into the new half of the split, or nullopt to use the target's own
+    //   minimum size.
+    // Return value:
+    // - This will return nullopt if the target isn't in this tab, or if a split of
+    //   the given size/direction was not possible. Otherwise it returns the split
+    //   direction with automatic converted to a cardinal direction.
+    std::optional<SplitDirection> Tab::PreCalculateCanSplit(const std::shared_ptr<Pane>& target,
+                                                            SplitDirection splitType,
+                                                            const float splitSize,
+                                                            winrt::Windows::Foundation::Size availableSpace,
+                                                            const std::optional<winrt::Windows::Foundation::Size> newPaneMinSize) const
+    {
+        ASSERT_UI_THREAD();
+
+        if (!target)
+        {
+            return std::nullopt;
+        }
+
+        return _rootPane->PreCalculateCanSplit(target, splitType, splitSize, availableSpace, newPaneMinSize).value_or(std::nullopt);
     }
 
     // Method Description:

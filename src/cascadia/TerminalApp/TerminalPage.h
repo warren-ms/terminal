@@ -45,6 +45,29 @@ namespace winrt::TerminalApp::implementation
     inline constexpr uint32_t DefaultRowsToScroll{ 3 };
     inline constexpr std::wstring_view TabletInputServiceKey{ L"TabletInputService" };
 
+    // DataPackage property names used by our own tab drags. `windowId` and
+    // `pid` identify the drag as ours; the rest describe the dragged tab so
+    // that a pane-area drop target can validate itself before accepting.
+    inline constexpr std::wstring_view TabDragWindowIdKey{ L"windowId" };
+    inline constexpr std::wstring_view TabDragPidKey{ L"pid" };
+    inline constexpr std::wstring_view TabDragIdKey{ L"terminalTabDragId" };
+    inline constexpr std::wstring_view TabDragSourceMinWidthKey{ L"terminalTabDragMinWidth" };
+    inline constexpr std::wstring_view TabDragSourceMinHeightKey{ L"terminalTabDragMinHeight" };
+
+    // A tab dropped into the pane area always takes half of the target pane.
+    inline constexpr float PaneDropSplitSize{ 0.5f };
+
+    // How long a tab drag has to sit on a tab header before we switch to that
+    // tab, so that the user can aim at one of its panes.
+    inline constexpr std::chrono::milliseconds TabHoverSwitchDelay{ 500 };
+
+    // WinUI doesn't tell a cross-window drop target when a drag was cancelled,
+    // and it doesn't raise DragOver for a stationary pointer either. This is
+    // how long we wait without any drag activity before we assume the drag is
+    // gone and undo the preview. It must comfortably exceed the hover delay,
+    // and it may only ever clear/restore state - never commit anything.
+    inline constexpr std::chrono::seconds TabDragLeakGuardTimeout{ 3 };
+
     enum StartupState : int
     {
         NotInitialized = 0,
@@ -351,7 +374,195 @@ namespace winrt::TerminalApp::implementation
         {
             winrt::com_ptr<winrt::TerminalApp::implementation::Tab> draggedTab{ nullptr };
             winrt::Windows::Foundation::Point dragOffset{ 0, 0 };
+            // Identifies this drag in the DataPackage, so that the destination
+            // page can tell whether the drag is one of its own tabs.
+            uint64_t dragId{ 0 };
         } _stashed;
+
+        // What we learned about the tab drag currently hovering our content
+        // area. Only ever populated for one of our own tab drags.
+        struct PaneDragSource
+        {
+            uint64_t windowId{ 0 };
+            uint64_t dragId{ 0 };
+            // The minimum size of the entire dragged pane tree.
+            winrt::Windows::Foundation::Size minSize{ 0, 0 };
+        };
+
+        // The pane, direction and geometry that a drop at the current pointer
+        // position would use. Bounds are in TabContent coordinates.
+        struct PaneDropTarget
+        {
+            winrt::weak_ref<winrt::TerminalApp::Tab> tab{ nullptr };
+            std::weak_ptr<Pane> pane;
+            uint32_t tabIndex{ 0 };
+            uint32_t paneId{ 0 };
+            winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction{ winrt::Microsoft::Terminal::Settings::Model::SplitDirection::Right };
+            winrt::Windows::Foundation::Rect paneBounds{ 0, 0, 0, 0 };
+            winrt::Windows::Foundation::Rect previewBounds{ 0, 0, 0, 0 };
+
+            bool operator==(const PaneDropTarget& other) const noexcept;
+        };
+
+        std::optional<PaneDropTarget> _paneDropTarget{ std::nullopt };
+
+        static uint64_t _nextTabDragId() noexcept;
+        static std::optional<PaneDragSource> _paneDragSourceFromDataView(const winrt::Windows::ApplicationModel::DataTransfer::DataPackageView& dataView) noexcept;
+        static winrt::Windows::Foundation::Rect _paneDropPreviewBounds(const winrt::Windows::Foundation::Rect& paneBounds,
+                                                                      const winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction) noexcept;
+
+        uint64_t _describeTabDrag(const winrt::Windows::ApplicationModel::DataTransfer::DataPackage& data,
+                                 const winrt::com_ptr<Tab>& tab) const;
+        bool _tabSupportsPaneDrop(const winrt::com_ptr<Tab>& tab) const noexcept;
+        bool _tabSupportsPaneDrop(const winrt::TerminalApp::Tab& tab) const;
+        bool _paneDragSourceIsTab(const PaneDragSource& source, const winrt::com_ptr<Tab>& tab) const;
+        bool _paneBoundsInTabContent(const std::shared_ptr<Pane>& pane, winrt::Windows::Foundation::Rect& bounds) const;
+        std::shared_ptr<Pane> _paneDropLeafForPoint(const winrt::com_ptr<Tab>& tab,
+                                                    const winrt::Windows::Foundation::Point& point,
+                                                    winrt::Windows::Foundation::Rect& bounds) const;
+        std::optional<PaneDropTarget> _calculatePaneDropTarget(const winrt::Windows::Foundation::Point& point,
+                                                               const PaneDragSource& source) const;
+
+        bool _updatePaneDropTarget(const winrt::Windows::Foundation::Point& point, const PaneDragSource& source);
+        void _showPaneDropPreview(const PaneDropTarget& target);
+        void _hidePaneDropPreview();
+        void _clearPaneDropState();
+
+#pragma region Destination-local pending pane drop
+        // Once we've accepted a drop we know the exact tab, pane and direction
+        // to use, but the content doesn't arrive until later in the drag
+        // machinery. We stash that decision here and consume it at commit time.
+        //
+        // Everything about this state is one-shot: consumers `_take...()` it out
+        // of the page *before* they mutate anything, so a re-entrant drop, a
+        // second transfer, or a commit that throws can never apply it twice.
+        // Nothing here ever holds the destination alive.
+
+        // The destination half of an accepted drop, shared by both flavours.
+        struct PendingPaneDropTarget
+        {
+            // Weak: the destination tab and pane can both be closed while the
+            // drop is in flight. `paneId` lets us prove the pane we get back is
+            // still the pane we were pointed at.
+            winrt::weak_ref<winrt::TerminalApp::Tab> tab{ nullptr };
+            std::weak_ptr<Pane> pane;
+            uint32_t paneId{ 0 };
+            winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction{ winrt::Microsoft::Terminal::Settings::Model::SplitDirection::Right };
+        };
+
+        // A drop whose source tab is one of ours. We hold the source tab
+        // strongly: we're about to detach its root, and the tab-drag machinery
+        // may drop its own references before we get to run.
+        struct PendingLocalPaneMove
+        {
+            PendingPaneDropTarget target;
+            winrt::com_ptr<Tab> sourceTab{ nullptr };
+        };
+
+        // A drop whose source tab lives in another window. The content comes
+        // back to us as a brand new (temporary) tab, which we then take apart.
+        struct PendingRemotePaneMove
+        {
+            PendingPaneDropTarget target;
+            // Every tab that existed before we asked for the content. The tab
+            // that isn't in here afterwards is the temporary one. Held strongly
+            // so identity comparison stays meaningful (a weak ref to a dead tab
+            // and a weak ref to a different dead tab look identical), and
+            // discarded with the rest of the state immediately after use.
+            std::vector<winrt::TerminalApp::Tab> preexistingTabs;
+        };
+
+        // A pending target that has been proven good *right now*.
+        struct ResolvedPaneDropTarget
+        {
+            winrt::com_ptr<Tab> tab{ nullptr };
+            std::shared_ptr<Pane> pane;
+            // The direction with Automatic resolved, as PreCalculateCanSplit
+            // returned it.
+            winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction{ winrt::Microsoft::Terminal::Settings::Model::SplitDirection::Right };
+        };
+
+        std::optional<PendingLocalPaneMove> _pendingLocalPaneMove{ std::nullopt };
+        std::optional<PendingRemotePaneMove> _pendingRemotePaneMove{ std::nullopt };
+
+        std::optional<PendingPaneDropTarget> _makePendingPaneDropTarget(const PaneDropTarget& target) const;
+        bool _stashPendingLocalPaneMove(const PaneDropTarget& target,
+                                        const winrt::com_ptr<Tab>& sourceTab);
+        bool _stashPendingRemotePaneMove(const PaneDropTarget& target);
+        void _clearPendingPaneMoves() noexcept;
+        std::optional<PendingLocalPaneMove> _takePendingLocalPaneMove() noexcept;
+        std::optional<PendingRemotePaneMove> _takePendingRemotePaneMove() noexcept;
+
+        std::vector<winrt::TerminalApp::Tab> _snapshotTabIdentities() const;
+        winrt::TerminalApp::Tab _tabAddedSinceSnapshot(const std::vector<winrt::TerminalApp::Tab>& preexisting) const;
+
+        std::optional<ResolvedPaneDropTarget> _resolvePendingPaneDrop(const PendingPaneDropTarget& target,
+                                                                     const winrt::Windows::Foundation::Size& incomingMinSize,
+                                                                     const winrt::Windows::Foundation::Size& availableSpace) const;
+        std::optional<ResolvedPaneDropTarget> _resolvePendingPaneDrop(const PendingPaneDropTarget& target,
+                                                                     const winrt::Windows::Foundation::Size& incomingMinSize) const;
+#pragma endregion
+
+#pragma region Pane-content drag routing and commit
+        void _onTabContentDragEnter(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onTabContentDragOver(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onTabContentDragLeave(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onTabContentDrop(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _trackPaneDragOverContent(const winrt::Windows::UI::Xaml::DragEventArgs& e);
+
+        void _exitZoomForPaneMove(const winrt::com_ptr<Tab>& tab);
+        bool _attachDetachedRootToTarget(std::shared_ptr<Pane> root, const ResolvedPaneDropTarget& resolved);
+        bool _commitPaneMove(const winrt::com_ptr<Tab>& sourceTab,
+                             const PendingPaneDropTarget& target,
+                             const bool restoreSelectionOnFailure);
+        bool _commitPendingLocalPaneMove();
+        bool _commitPendingRemotePaneMove(PendingRemotePaneMove& move);
+        void _postPendingLocalPaneMove();
+#pragma endregion
+
+        // While one of our own tab drags hovers a tab header, we preview that
+        // tab (without focusing it) so the user can aim at one of its panes.
+        // Tabs are held by identity, never by index: tabs move around a lot
+        // mid-drag, and either of these tabs can be closed underneath us.
+        struct TabHoverSwitchState
+        {
+            // The drag that armed this state, so a second drag can't inherit it.
+            uint64_t dragId{ 0 };
+            uint64_t sourceWindowId{ 0 };
+            // The tab the hover timer is currently counting down for.
+            winrt::TerminalApp::Tab pendingTab{ nullptr };
+            // The tab we previewed, and the selection it replaced.
+            winrt::TerminalApp::Tab switchedTab{ nullptr };
+            winrt::TerminalApp::Tab restoreTab{ nullptr };
+            // A drop committed against the previewed tab: never restore.
+            bool committed{ false };
+        };
+
+        TabHoverSwitchState _tabHoverSwitch{};
+        SafeDispatcherTimer _tabHoverSwitchTimer;
+        SafeDispatcherTimer _tabDragLeakGuardTimer;
+        // Set only while we're previewing a tab for a drag, so that
+        // _UpdatedSelectedTab shows the content without stealing focus.
+        bool _previewingTabSelection{ false };
+
+        static bool _pointWithinSize(const winrt::Windows::Foundation::Point& point, const double width, const double height) noexcept;
+        winrt::TerminalApp::Tab _tabStripTabUnderPoint(const winrt::Windows::UI::Xaml::DragEventArgs& e) const;
+        bool _canHoverSwitchToTab(const winrt::TerminalApp::Tab& tab, const PaneDragSource& source) const;
+        void _updateTabHoverSwitch(const PaneDragSource& source, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _armTabHoverSwitch(const PaneDragSource& source, const winrt::TerminalApp::Tab& tab);
+        void _disarmTabHoverSwitch();
+        void _onTabHoverSwitchTick(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::Foundation::IInspectable& e);
+        void _onTabDragLeakGuardTick(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::Foundation::IInspectable& e);
+        void _selectTabForDrag(const winrt::TerminalApp::Tab& tab, const bool focusContent);
+        void _refreshTabDragLeakGuard();
+        void _stopTabDragLeakGuard();
+        void _markTabHoverDragEnteredContent();
+        void _markTabHoverDropCommitted();
+        void _clearTabHoverSwitchState(const bool restoreSelection, const bool focusRestoredTab);
+
+        // The two entry points every pane-drag cleanup path goes through.
+        void _endPaneDrag(const bool restoreSelection, const bool focusRestoredTab = true);
+        void _forgetTabInPaneDragState(const winrt::TerminalApp::Tab& tab);
 
         safe_void_coroutine _NewTerminalByDrop(const Windows::Foundation::IInspectable&, winrt::Windows::UI::Xaml::DragEventArgs e);
 
